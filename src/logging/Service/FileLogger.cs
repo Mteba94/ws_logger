@@ -1,56 +1,98 @@
 ﻿using logging.Interface;
 using logging.Model;
 using Microsoft.Extensions.Options;
+using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Unicode;
+using System.Threading.Channels;
 
 namespace logging.Service;
 
-public class FileLogger : IFileLogger
+public class FileLogger : IFileLogger, IDisposable
 {
-    private readonly object _lockObject = new object();
+    private readonly Channel<string> _logChannel;
     private readonly string _logFilePath;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _backgroundTask;
+
+    public static readonly JsonSerializerOptions _options = new JsonSerializerOptions
+    {
+        Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+    };
 
     public FileLogger(IOptions<LogsSettings> settings)
     {
         _logFilePath = settings.Value.Directorio;
+        _logChannel = Channel.CreateUnbounded<string>();
+        _backgroundTask = Task.Run(() => ProcessQueueAsync());
     }
 
-    public void Log(string fileName, string methodName, string logType, string data, string error = null!)
+    public void Log(string fileName, string methodName, string logType, object data, string error = null!)
     {
-        // Verificación para saber si el log es de entrada o salida
-        string typePrefix;
-        if (logType == "0")
+        string jsonString = "{}";
+        try
         {
-            typePrefix = "INPUT:";
+            if (data != null)
+                jsonString = JsonSerializer.Serialize(data, _options);
         }
-        else if (logType == "1")
+        catch
         {
-            typePrefix = "OUTPUT:";
+            jsonString = data?.ToString() ?? "{}";
         }
-        else
+
+
+        string typePrefix = logType switch
         {
-            typePrefix = "LOG:"; // Tipo por defecto si no es 0 ni 1
-        }
+            "0" => "INPUT:",
+            "1" => "OUTPUT:",
+            _ => "LOG:"
+        };
+
+        string logEntry = $"{DateTime.Now:MM/dd/yyyy h:mm:ss tt} - METODO: {methodName} - {typePrefix} {jsonString}";
 
         string fileNameFN = GetDynamicLogFileName(fileName);
+        string dynamicDirectoryPath = GetDynamicLogDirectoryPath();
+        string filePath = Path.Combine(dynamicDirectoryPath, fileNameFN);
 
-        // Formato de la cadena de log
-        string logEntry = $"{DateTime.Now:MM/dd/yyyy h:mm:ss tt} - METODO: {methodName} - {typePrefix} {data}";
-
-        string filePath = Path.Combine(_logFilePath, fileNameFN);
-
-        // Asegurar que el directorio existe antes de escribir
-        string? directoryPath = Path.GetDirectoryName(filePath);
-
-        if (directoryPath != null && !Directory.Exists(directoryPath))
+        if (!Directory.Exists(dynamicDirectoryPath))
         {
-            Directory.CreateDirectory(directoryPath);
+            Directory.CreateDirectory(dynamicDirectoryPath);
         }
 
-        // Escribir en el archivo de forma segura
-        lock (_lockObject)
+        _logChannel.Writer.TryWrite(filePath + "|" + logEntry);
+    }
+
+
+    private async Task ProcessQueueAsync()
+    {
+        await foreach (var item in _logChannel.Reader.ReadAllAsync(_cts.Token))
         {
-            File.AppendAllText(filePath, logEntry + Environment.NewLine);
+            try
+            {
+                var parts = item.Split('|', 2);
+                var filePath = parts[0];
+                var logEntry = parts[1];
+
+                await File.AppendAllTextAsync(filePath, logEntry + Environment.NewLine, Encoding.UTF8);
+            }
+            catch
+            {
+                // Aquí puedes loguear a otro destino si quieres fallbacks
+            }
         }
+    }
+
+    private string GetDynamicLogDirectoryPath()
+    {
+        var now = DateTime.Now;
+        string year = now.Year.ToString();
+        string month = now.ToString("MMMM", CultureInfo.CurrentCulture); // Nombre del mes
+        string day = now.Day.ToString();
+
+        // Combina la ruta base con las carpetas dinámicas
+        return Path.Combine(_logFilePath, year, month, day);
     }
 
     private string GetDynamicLogFileName(string filename)
@@ -67,5 +109,20 @@ public class FileLogger : IFileLogger
         string fileNameFN = $"{filename} {startHour:D2}-{endHour:D2}Hrs.txt";
 
         return fileNameFN;
+    }
+
+    public void Dispose()
+    {
+        _logChannel.Writer.Complete();
+        _cts.Cancel();
+
+        try
+        {
+            _backgroundTask.Wait();
+        }
+        catch (AggregateException)
+        {
+            // Ignora errores si se canceló
+        }
     }
 }
